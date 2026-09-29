@@ -1,4 +1,4 @@
-use ron::ser::{to_string_pretty};
+use ron::ser::to_string_pretty;
 use config::{Config as ConfigLoader, File};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -14,8 +14,10 @@ pub struct SpeedPoint {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Strategy {
+    pub order: usize, // Added order field
     pub fan_speed_update_frequency: f32,
     pub moving_average_interval: u32,
+    pub glyph: String,
     pub speed_curve: Vec<SpeedPoint>,
 }
 
@@ -39,18 +41,22 @@ fn write_config<P: AsRef<Path>>(path: P, config: &FanConfig) -> std::io::Result<
     fs::write(path, ron_string)
 }
 
-pub fn load_or_create_config() -> Result<FanConfig, Box<dyn std::error::Error>> {
+pub fn load_or_create_config() -> FanConfig {
     let path = get_config_file();
+    
     if !path.exists() {
         let default = default::default_fan_config();
-        write_config(&path, &default)?;
-        return Ok(default);
+        let _ = write_config(&path, &default);
+        return default;
     }
 
-    let loaded = ConfigLoader::builder()
+    ConfigLoader::builder()
         .add_source(File::with_name(path.to_str().unwrap()))
-        .build()?
-        .try_deserialize::<FanConfig>()?;
-
-    Ok(loaded)
+        .build()
+        .and_then(|c| c.try_deserialize::<FanConfig>())
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to load config: {}. Falling back to default.", e);
+            let default = default::default_fan_config();
+            default
+        })
 }

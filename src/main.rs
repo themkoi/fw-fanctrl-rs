@@ -15,7 +15,6 @@ use log::{debug, error, info, warn};
 use serde::Serialize;
 
 const SOCK_PATH: &str = "/tmp/fw-fanctrl-rs.sock";
-
 const SOCK_INFO_PATH: &str = "/tmp/fw-fanctrl-info.sock";
 
 mod fan_config;
@@ -39,6 +38,14 @@ struct Status {
     strategy: String,
     speed: u8,
     paused: bool,
+}
+
+// Updated struct for serializing list output to JSON with order
+#[derive(Serialize)]
+struct StrategyEntry {
+    name: String,
+    glyph: String,
+    order: usize,
 }
 
 fn parse_temp(input: &str) -> TempParsed {
@@ -96,14 +103,14 @@ fn run_daemon() -> std::io::Result<()> {
     if Path::new(SOCK_PATH).exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            "daemon already running Socket already exsists?",
+            "daemon already running Socket already exists?",
         ));
     }
 
     if Path::new(SOCK_INFO_PATH).exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            "daemon already running Socket already exsists?",
+            "daemon already running Socket already exists?",
         ));
     }
     let (status_tx, status_rx) = mpsc::channel::<Status>();
@@ -145,10 +152,12 @@ fn run_daemon() -> std::io::Result<()> {
     let listener = UnixListener::bind(SOCK_PATH)?;
     fs::set_permissions(SOCK_PATH, fs::Permissions::from_mode(0o666))?;
 
-    let mut config = fan_config::load_or_create_config().unwrap();
+    let mut config = fan_config::load_or_create_config();
     let strategy_name = Arc::new(Mutex::new(config.default_strategy.clone()));
     let current_strategy = Arc::new(Mutex::new(Strategy {
+        order: 0,
         fan_speed_update_frequency: 2.0,
+        glyph: "test-pipe".to_string(),
         moving_average_interval: 30,
         speed_curve: vec![],
     }));
@@ -320,8 +329,7 @@ fn run_daemon() -> std::io::Result<()> {
                         let msg = format!("Unknown strategy: {}", name);
                         let _ = stream.write_all(msg.as_bytes());
                     }
-                }
-                if received_trimmed == "print" {
+                } else if received_trimmed == "print" {
                     let name_lock = strategy_name.lock().unwrap();
                     let fan_speed = fan_speed_shared.lock().unwrap();
                     let paused = paused_listener.lock().unwrap();
@@ -333,7 +341,6 @@ fn run_daemon() -> std::io::Result<()> {
                     };
 
                     let msg = serde_json::to_string(&status).unwrap();
-
                     let _ = stream.write_all(msg.as_bytes());
                 } else if let Some(arguments) = received_trimmed.strip_prefix("print ") {
                     let name_lock = strategy_name.lock().unwrap();
@@ -356,6 +363,36 @@ fn run_daemon() -> std::io::Result<()> {
                     };
 
                     let _ = stream.write_all(msg.as_bytes());
+                } else if received_trimmed.starts_with("list") {
+                    let fmt = if received_trimmed == "list" {
+                        "human"
+                    } else {
+                        received_trimmed.strip_prefix("list ").unwrap_or("").trim()
+                    };
+
+                    // Collect and sort strategies by their order field
+                    let mut sorted_strategies: Vec<(&String, &Strategy)> = config.strategies.iter().collect();
+                    sorted_strategies.sort_by_key(|(_, strategy)| strategy.order);
+
+                    let mut response = String::new();
+                    if fmt == "json" {
+                        let entries: Vec<StrategyEntry> = sorted_strategies
+                            .iter()
+                            .map(|(name, strategy)| StrategyEntry {
+                                name: (*name).clone(),
+                                glyph: strategy.glyph.clone(),
+                                order: strategy.order,
+                            })
+                            .collect();
+                        response = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
+                    } else {
+                        // Default human-readable format
+                        response = String::from("Available strategies:\n");
+                        for (name, strategy) in sorted_strategies {
+                            response.push_str(&format!("  {:<15} {}\n", name, strategy.glyph));
+                        }
+                    }
+                    let _ = stream.write_all(response.as_bytes());
                 } else if let Some(arguments) = received_trimmed.strip_prefix("tool ") {
                     let mut cmd = Command::new("framework_tool");
                     for arg in arguments.split_whitespace() {
@@ -386,7 +423,7 @@ fn run_daemon() -> std::io::Result<()> {
                     fan_thread.thread().unpark();
                     let _ = stream.write_all(b"Service resumed!");
                 } else if received_trimmed == "reload" {
-                    config = fan_config::load_or_create_config().unwrap();
+                    config = fan_config::load_or_create_config();
                     let _ = stream.write_all(b"Config reloaded");
                 } else {
                     let _ = stream.write_all(b"unknown or unfinished argument");
@@ -408,16 +445,17 @@ fn send_to_daemon(msg: String) -> std::io::Result<String> {
 fn print_help() {
     println!(
         "Usage:
-    run             Start the fan control daemon (requires root)
-    use <strategy>  Switch to a fan strategy
-    print <format>  Show current strategy, fan speed, and status (format can be json or human)
-    reset           Reset strategy to default
-    pause           Pause fan control
-    resume          Resume fan control
-    reload          Reload config
-    listen          listen for changes like fan speed strategy paused
-    tool <args>     Run arbitrary framework_tool commands
-    help / --help   Show this help message"
+             run             Start the fan control daemon (requires root)
+             use <strategy>  Switch to a fan strategy
+             list [format]   List all available strategies and their glyphs (format can be json or human)
+             print <format>  Show current strategy, fan speed, and status (format can be json or human)
+             reset           Reset strategy to default
+             pause           Pause fan control
+             resume          Resume fan control
+             reload          Reload config
+             listen          Listen for changes like fan speed, strategy, paused
+             tool <args>     Run arbitrary framework_tool commands
+             help / --help   Show this help message"
     );
 }
 
