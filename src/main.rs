@@ -50,6 +50,15 @@ struct StrategyEntry {
     order: usize,
 }
 
+fn set_max_temp(temp: u32, ryzen_adj: RyzenAdj) -> Result<(), ()> {
+    if let Err(error) = ryzen_adj.set_apu_skin_temp_limit(temp) {
+        eprintln!("Error setting APU skin temperature limit: {:?}", error);
+        return Err(());
+    }
+
+    Ok(())
+}
+
 fn parse_thermal(thermal: &ThermalInfo) -> TempParsed {
     let mut out = TempParsed::default();
 
@@ -118,14 +127,10 @@ fn fail_safe(ec: &CrosEc, message: &str) -> ! {
     error!("CRITICAL: {}", message);
 
     if let Err(e) = ec.autofanctrl(None) {
-        error!(
-            "CRITICAL: Failed to enable automatic fan control: {:?}",
-            e
-        );
+        error!("CRITICAL: Failed to enable automatic fan control: {:?}", e);
     } else {
         error!("Automatic fan control enabled");
     }
-
 
     match UnixStream::connect(SOCK_INFO_PATH) {
         Ok(mut stream) => {
@@ -136,16 +141,12 @@ fn fail_safe(ec: &CrosEc, message: &str) -> ! {
             }
         }
         Err(e) => {
-            error!(
-                "Failed to connect to notification listener: {}",
-                e
-            );
+            error!("Failed to connect to notification listener: {}", e);
         }
     }
 
     std::process::exit(1);
 }
-
 
 lazy_static::lazy_static! {
     static ref BROADCAST_LOCK: Mutex<()> = Mutex::new(());
@@ -170,10 +171,7 @@ fn run_daemon() -> std::io::Result<()> {
     let clients = Arc::new(Mutex::new(Vec::new()));
 
     let info_listener = UnixListener::bind(SOCK_INFO_PATH)?;
-    fs::set_permissions(
-        SOCK_INFO_PATH,
-        fs::Permissions::from_mode(0o666),
-    )?;
+    fs::set_permissions(SOCK_INFO_PATH, fs::Permissions::from_mode(0o666))?;
 
     let clients_clone = Arc::clone(&clients);
     let client_connected = Arc::new(Mutex::new(false));
@@ -204,25 +202,20 @@ fn run_daemon() -> std::io::Result<()> {
             let msg = format!("{msg}\n");
 
             let mut clients = clients_clone.lock().unwrap();
-            clients.retain_mut(|client| {
-                client.write_all(msg.as_bytes()).is_ok()
-            });
+            clients.retain_mut(|client| client.write_all(msg.as_bytes()).is_ok());
         }
     });
 
     let listener = UnixListener::bind(SOCK_PATH)?;
-    fs::set_permissions(
-        SOCK_PATH,
-        fs::Permissions::from_mode(0o666),
-    )?;
+    fs::set_permissions(SOCK_PATH, fs::Permissions::from_mode(0o666))?;
 
     let mut config = fan_config::load_or_create_config();
-    let strategy_name =
-        Arc::new(Mutex::new(config.default_strategy.clone()));
+    let strategy_name = Arc::new(Mutex::new(config.default_strategy.clone()));
 
     let current_strategy = Arc::new(Mutex::new(Strategy {
         order: 0,
         fan_speed_update_frequency: 2.0,
+        max_temp: 80,
         glyph: "test-pipe".to_string(),
         moving_average_interval: 30,
         speed_curve: vec![],
@@ -321,13 +314,7 @@ fn run_daemon() -> std::io::Result<()> {
             let parsed = match thermal {
                 Ok(thermal) => parse_thermal(&thermal),
                 Err(e) => {
-                    fail_safe(
-                        &ec,
-                        &format!(
-                            "Failed to read thermal information: {:?}",
-                            e
-                        ),
-                    );
+                    fail_safe(&ec, &format!("Failed to read thermal information: {:?}", e));
                 }
             };
 
@@ -371,8 +358,7 @@ fn run_daemon() -> std::io::Result<()> {
             let fan_speed_full: u8 = fan_speed as u8;
 
             {
-                let mut fan_speed_lock =
-                    fan_speed_thread.lock().unwrap();
+                let mut fan_speed_lock = fan_speed_thread.lock().unwrap();
                 *fan_speed_lock = fan_speed_full;
             }
 
@@ -383,10 +369,7 @@ fn run_daemon() -> std::io::Result<()> {
                     debug!("Fan duty set to {}%", fan_speed_full)
                 }
                 Err(e) => {
-                    fail_safe(
-                        &ec,
-                        &format!("Failed to set fan duty: {:?}", e),
-                    );
+                    fail_safe(&ec, &format!("Failed to set fan duty: {:?}", e));
                 }
             }
         }
@@ -401,47 +384,35 @@ fn run_daemon() -> std::io::Result<()> {
             let mut buf = [0u8; 1024];
 
             if let Ok(n) = stream.read(&mut buf) {
-                let received =
-                    String::from_utf8_lossy(&buf[..n]).to_string();
+                let received = String::from_utf8_lossy(&buf[..n]).to_string();
                 let received_trimmed = received.trim();
 
-                if let Some(name) =
-                    received_trimmed.strip_prefix("use ")
-                {
+                if let Some(name) = received_trimmed.strip_prefix("use ") {
                     let name = name.trim();
 
                     info!("received: {}", received_trimmed);
 
                     if config.strategies.contains_key(name) {
                         {
-                            let mut name_lock =
-                                strategy_name.lock().unwrap();
+                            let mut name_lock = strategy_name.lock().unwrap();
                             *name_lock = name.to_string();
                         }
 
                         {
-                            let mut profile =
-                                current_strategy.lock().unwrap();
-                            *profile =
-                                config.strategies[name].clone();
+                            let mut profile = current_strategy.lock().unwrap();
+                            *profile = config.strategies[name].clone();
                         }
 
                         info!("Switched to strategy: {}", name);
 
-                        let msg =
-                            format!("Switched to strategy: {}", name);
+                        let msg = format!("Switched to strategy: {}", name);
                         let _ = stream.write_all(msg.as_bytes());
 
-                        let name_lock =
-                            strategy_name.lock().unwrap();
-                        let fan_speed =
-                            fan_speed_shared.lock().unwrap();
-                        let paused =
-                            paused_listener.lock().unwrap();
+                        let name_lock = strategy_name.lock().unwrap();
+                        let fan_speed = fan_speed_shared.lock().unwrap();
+                        let paused = paused_listener.lock().unwrap();
 
-                        info!(
-                            "changes detected writing to socket"
-                        );
+                        info!("changes detected writing to socket");
 
                         let status = Status {
                             strategy: name_lock.to_string(),
@@ -453,17 +424,13 @@ fn run_daemon() -> std::io::Result<()> {
                     } else {
                         warn!("Unknown strategy: {}", name);
 
-                        let msg =
-                            format!("Unknown strategy: {}", name);
+                        let msg = format!("Unknown strategy: {}", name);
                         let _ = stream.write_all(msg.as_bytes());
                     }
                 } else if received_trimmed == "print" {
-                    let name_lock =
-                        strategy_name.lock().unwrap();
-                    let fan_speed =
-                        fan_speed_shared.lock().unwrap();
-                    let paused =
-                        paused_listener.lock().unwrap();
+                    let name_lock = strategy_name.lock().unwrap();
+                    let fan_speed = fan_speed_shared.lock().unwrap();
+                    let paused = paused_listener.lock().unwrap();
 
                     let status = Status {
                         strategy: name_lock.to_string(),
@@ -471,18 +438,12 @@ fn run_daemon() -> std::io::Result<()> {
                         paused: *paused,
                     };
 
-                    let msg =
-                        serde_json::to_string(&status).unwrap();
+                    let msg = serde_json::to_string(&status).unwrap();
                     let _ = stream.write_all(msg.as_bytes());
-                } else if let Some(arguments) =
-                    received_trimmed.strip_prefix("print ")
-                {
-                    let name_lock =
-                        strategy_name.lock().unwrap();
-                    let fan_speed =
-                        fan_speed_shared.lock().unwrap();
-                    let paused =
-                        paused_listener.lock().unwrap();
+                } else if let Some(arguments) = received_trimmed.strip_prefix("print ") {
+                    let name_lock = strategy_name.lock().unwrap();
+                    let fan_speed = fan_speed_shared.lock().unwrap();
+                    let paused = paused_listener.lock().unwrap();
 
                     let status = Status {
                         strategy: name_lock.to_string(),
@@ -495,9 +456,7 @@ fn run_daemon() -> std::io::Result<()> {
                     } else {
                         format!(
                             "Strategy: {}\nSpeed: {}\nActive: {}",
-                            status.strategy,
-                            status.speed,
-                            status.paused
+                            status.strategy, status.speed, status.paused
                         )
                     };
 
@@ -506,56 +465,41 @@ fn run_daemon() -> std::io::Result<()> {
                     let fmt = if received_trimmed == "list" {
                         "human"
                     } else {
-                        received_trimmed
-                            .strip_prefix("list ")
-                            .unwrap_or("")
-                            .trim()
+                        received_trimmed.strip_prefix("list ").unwrap_or("").trim()
                     };
 
-                    let mut sorted_strategies:
-                        Vec<(&String, &Strategy)> =
+                    let mut sorted_strategies: Vec<(&String, &Strategy)> =
                         config.strategies.iter().collect();
 
-                    sorted_strategies
-                        .sort_by_key(|(_, strategy)| strategy.order);
+                    sorted_strategies.sort_by_key(|(_, strategy)| strategy.order);
 
-                    let mut response = String::new();
+                    let mut response;
 
                     if fmt == "json" {
-                        let entries: Vec<StrategyEntry> =
-                            sorted_strategies
-                                .iter()
-                                .map(|(name, strategy)| {
-                                    StrategyEntry {
-                                        name: (*name).clone(),
-                                        glyph: strategy.glyph.clone(),
-                                        order: strategy.order,
-                                    }
-                                })
-                                .collect();
+                        let entries: Vec<StrategyEntry> = sorted_strategies
+                            .iter()
+                            .map(|(name, strategy)| StrategyEntry {
+                                name: (*name).clone(),
+                                glyph: strategy.glyph.clone(),
+                                order: strategy.order,
+                            })
+                            .collect();
 
-                        response = serde_json::to_string(&entries)
-                            .unwrap_or_else(|_| "[]".to_string());
-                    } else {
                         response =
-                            String::from("Available strategies:\n");
+                            serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
+                    } else {
+                        response = String::from("Available strategies:\n");
 
                         for (name, strategy) in sorted_strategies {
-                            response.push_str(&format!(
-                                "  {:<15} {}\n",
-                                name, strategy.glyph
-                            ));
+                            response.push_str(&format!("  {:<15} {}\n", name, strategy.glyph));
                         }
                     }
 
                     let _ = stream.write_all(response.as_bytes());
                 } else if received_trimmed == "reset" {
-                    let mut profile =
-                        current_strategy.lock().unwrap();
+                    let mut profile = current_strategy.lock().unwrap();
 
-                    *profile = config
-                        .strategies[&config.default_strategy.clone()]
-                        .clone();
+                    *profile = config.strategies[&config.default_strategy.clone()].clone();
 
                     let msg = format!(
                         "Strategy reset to default! Strategy in use: {}",
@@ -569,21 +513,16 @@ fn run_daemon() -> std::io::Result<()> {
                     if let Err(e) = ec.autofanctrl(None) {
                         fail_safe(
                             &ec,
-                            &format!(
-                                "Failed to enable automatic fan control: {:?}",
-                                e
-                            ),
+                            &format!("Failed to enable automatic fan control: {:?}", e),
                         );
                     }
 
-                    let mut pause =
-                        paused_listener.lock().unwrap();
+                    let mut pause = paused_listener.lock().unwrap();
                     *pause = true;
 
                     let _ = stream.write_all(b"Service paused!");
                 } else if received_trimmed == "resume" {
-                    let mut pause =
-                        paused_listener.lock().unwrap();
+                    let mut pause = paused_listener.lock().unwrap();
 
                     *pause = false;
 
@@ -595,8 +534,7 @@ fn run_daemon() -> std::io::Result<()> {
 
                     let _ = stream.write_all(b"Config reloaded");
                 } else {
-                    let _ =
-                        stream.write_all(b"unknown or unfinished argument");
+                    let _ = stream.write_all(b"unknown or unfinished argument");
                 }
             }
         }
@@ -632,21 +570,13 @@ fn print_help() {
 
 fn notify_desktop(title: &str, message: &str, urgency: &str) {
     match Command::new("notify-send")
-        .args([
-            "-u",
-            urgency,
-            title,
-            message,
-        ])
+        .args(["-u", urgency, title, message])
         .status()
     {
         Ok(status) if status.success() => {}
 
         Ok(status) => {
-            error!(
-                "notify-send exited with status {}",
-                status
-            );
+            error!("notify-send exited with status {}", status);
         }
 
         Err(e) => {
@@ -665,11 +595,7 @@ fn listen_socket() -> std::io::Result<()> {
                     info!("Connected to fw-fanctrl daemon");
 
                     if !was_connected {
-                        notify_desktop(
-                            "fw-fanctrl-rs",
-                            "Fan control service connected",
-                            "normal",
-                        );
+                        notify_desktop("fw-fanctrl-rs", "Fan control service connected", "normal");
                     }
 
                     was_connected = true;
@@ -688,10 +614,7 @@ fn listen_socket() -> std::io::Result<()> {
                         was_connected = false;
                     }
 
-                    eprintln!(
-                        "Socket unavailable ({}), retrying in 1 second...",
-                        e
-                    );
+                    eprintln!("Socket unavailable ({}), retrying in 1 second...", e);
 
                     thread::sleep(Duration::from_secs(1));
                 }
@@ -703,9 +626,7 @@ fn listen_socket() -> std::io::Result<()> {
         loop {
             match stream.read(&mut buffer) {
                 Ok(0) => {
-                    warn!(
-                        "Daemon info socket closed"
-                    );
+                    warn!("Daemon info socket closed");
 
                     notify_desktop(
                         "fw-fanctrl-rs",
@@ -718,8 +639,7 @@ fn listen_socket() -> std::io::Result<()> {
                 }
 
                 Ok(n) => {
-                    let msg =
-                        String::from_utf8_lossy(&buffer[..n]);
+                    let msg = String::from_utf8_lossy(&buffer[..n]);
 
                     for line in msg.lines() {
                         let line = line.trim();
@@ -728,14 +648,8 @@ fn listen_socket() -> std::io::Result<()> {
                             continue;
                         }
 
-                        if let Some(message) =
-                            line.strip_prefix("emergency ")
-                        {
-                            notify_desktop(
-                                "fw-fanctrl-rs",
-                                message.trim(),
-                                "critical",
-                            );
+                        if let Some(message) = line.strip_prefix("emergency ") {
+                            notify_desktop("fw-fanctrl-rs", message.trim(), "critical");
                         } else {
                             println!("{}", line);
                         }
@@ -743,10 +657,7 @@ fn listen_socket() -> std::io::Result<()> {
                 }
 
                 Err(e) => {
-                    warn!(
-                        "Error reading daemon socket: {}, reconnecting...",
-                        e
-                    );
+                    warn!("Error reading daemon socket: {}, reconnecting...", e);
 
                     notify_desktop(
                         "fw-fanctrl-rs",
@@ -764,16 +675,12 @@ fn listen_socket() -> std::io::Result<()> {
     }
 }
 
-
-
 fn main() {
     env_logger::init();
 
     let args: Vec<String> = std::env::args().collect();
 
-    if args.len() <= 1
-        || args.iter().any(|a| a == "--help" || a == "help")
-    {
+    if args.len() <= 1 || args.iter().any(|a| a == "--help" || a == "help") {
         print_help();
     } else if args.len() > 1 && args[1] == "run" {
         if unsafe { libc::geteuid() != 0 } {
@@ -792,7 +699,7 @@ fn main() {
         let msg = args[1..].join(" ");
 
         match send_to_daemon(msg) {
-            Ok(response) => info!("{}", response),
+            Ok(response) => println!("{}", response),
             Err(e) => error!("failed: {}", e),
         }
     }

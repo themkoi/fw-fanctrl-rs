@@ -16,6 +16,7 @@ pub struct SpeedPoint {
 pub struct Strategy {
     pub order: usize, // Added order field
     pub fan_speed_update_frequency: f32,
+    pub max_temp: u32,
     pub moving_average_interval: u32,
     pub glyph: String,
     pub speed_curve: Vec<SpeedPoint>,
