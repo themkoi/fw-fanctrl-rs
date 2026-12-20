@@ -50,13 +50,77 @@ struct StrategyEntry {
     order: usize,
 }
 
-fn set_max_temp(temp: u32, ryzen_adj: RyzenAdj) -> Result<(), ()> {
-    if let Err(error) = ryzen_adj.set_apu_skin_temp_limit(temp) {
-        eprintln!("Error setting APU skin temperature limit: {:?}", error);
-        return Err(());
+/// Hard safety limit for the APU temperature limit.
+/// Any request above this value is refused and the failsafe kicks in.
+const MAX_TEMP_LIMIT: u32 = 100;
+
+/// Temperature restored by the failsafe.
+/// Matches the max_temp of the default ("quiet") strategy.
+const DEFAULT_MAX_TEMP: u32 = 85;
+
+/// Sets the APU temperature limit by invoking the `ryzenadj` CLI directly.
+///
+/// Safety:
+///  - temperatures above [`MAX_TEMP_LIMIT`] are refused
+///  - if `ryzenadj` fails for any reason, [`fail_safe`] runs, which sets the
+///    default temperature, enables automatic fan control and notifies
+fn set_max_temp(temp: u32) {
+    if temp > MAX_TEMP_LIMIT {
+        error!(
+            "Refusing to set max temp to {} C: above the {} C safety limit",
+            temp, MAX_TEMP_LIMIT
+        );
+
+        fail_safe(
+            &CrosEc::new(),
+            &format!(
+                "Max temp of {} C refused: above the {} C safety limit",
+                temp, MAX_TEMP_LIMIT
+            ),
+        );
     }
 
-    Ok(())
+    if let Err(reason) = try_apply_max_temp(temp) {
+        fail_safe(
+            &CrosEc::new(),
+            &format!(
+                "ryzenadj failed to set the max temp to {} C: {}",
+                temp, reason
+            ),
+        );
+    }
+
+    info!("APU temperature limit set to {} C", temp);
+}
+
+/// Sets the max temp to the default. Used by [`fail_safe`].
+fn set_default_max_temp() -> Result<(), String> {
+    error!(
+        "Failsafe: setting the max temp to the default ({} C)",
+        DEFAULT_MAX_TEMP
+    );
+
+    try_apply_max_temp(DEFAULT_MAX_TEMP)
+}
+
+/// Runs `ryzenadj --tctl-temp=<temp>`; returns `Err` with the reason on any failure.
+fn try_apply_max_temp(temp: u32) -> Result<(), String> {
+    let output = Command::new("ryzenadj")
+        .arg(format!("--tctl-temp={}", temp))
+        .output()
+        .map_err(|e| format!("failed to run ryzenadj: {}", e))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        Err(format!(
+            "ryzenadj exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ))
+    }
 }
 
 fn parse_thermal(thermal: &ThermalInfo) -> TempParsed {
@@ -125,6 +189,12 @@ fn parse_thermal(thermal: &ThermalInfo) -> TempParsed {
 
 fn fail_safe(ec: &CrosEc, message: &str) -> ! {
     error!("CRITICAL: {}", message);
+
+    // Never leave a stale or unsafe temperature limit behind: set the
+    // default max temp.
+    if let Err(e) = set_default_max_temp() {
+        error!("CRITICAL: Failed to set the default max temp: {}", e);
+    }
 
     if let Err(e) = ec.autofanctrl(None) {
         error!("CRITICAL: Failed to enable automatic fan control: {:?}", e);
@@ -403,6 +473,12 @@ fn run_daemon() -> std::io::Result<()> {
                             *profile = config.strategies[name].clone();
                         }
 
+                        // Apply the strategy's max temperature limit via ryzenadj.
+                        // On failure this runs the failsafe and exits.
+                        let max_temp = config.strategies[name].max_temp;
+
+                        set_max_temp(max_temp);
+
                         info!("Switched to strategy: {}", name);
 
                         let msg = format!("Switched to strategy: {}", name);
@@ -497,9 +573,17 @@ fn run_daemon() -> std::io::Result<()> {
 
                     let _ = stream.write_all(response.as_bytes());
                 } else if received_trimmed == "reset" {
-                    let mut profile = current_strategy.lock().unwrap();
+                    {
+                        let mut profile = current_strategy.lock().unwrap();
 
-                    *profile = config.strategies[&config.default_strategy.clone()].clone();
+                        *profile = config.strategies[&config.default_strategy.clone()].clone();
+                    }
+
+                    // Apply the default strategy's max temperature limit via ryzenadj.
+                    // On failure this runs the failsafe and exits.
+                    let max_temp = config.strategies[&config.default_strategy].max_temp;
+
+                    set_max_temp(max_temp);
 
                     let msg = format!(
                         "Strategy reset to default! Strategy in use: {}",
@@ -560,6 +644,7 @@ fn print_help() {
              list [format]   List all available strategies and their glyphs (format can be json or human)
              print <format>  Show current strategy, fan speed, and status (format can be json or human)
              reset           Reset strategy to default
+             max-temp <temp> Set the APU skin temperature limit in C (failsafe to default above 100 or on failure)
              pause           Pause fan control
              resume          Resume fan control
              reload          Reload config
@@ -694,6 +779,25 @@ fn main() {
     } else if args.len() > 1 && args[1] == "listen" {
         if let Err(e) = listen_socket() {
             error!("listen failed: {}", e);
+        }
+    } else if args[1] == "max-temp" {
+        if args.len() < 3 {
+            eprintln!("Usage: fw-fanctrl-rs max-temp <temperature in C>");
+            std::process::exit(1);
+        }
+
+        match args[2].parse::<u32>() {
+            Ok(temp) => {
+                // On failure this runs the failsafe and exits.
+                set_max_temp(temp);
+            }
+            Err(_) => {
+                error!(
+                    "Invalid temperature: '{}' (expected a number in C)",
+                    args[2]
+                );
+                std::process::exit(1);
+            }
         }
     } else if args.len() > 1 {
         let msg = args[1..].join(" ");
